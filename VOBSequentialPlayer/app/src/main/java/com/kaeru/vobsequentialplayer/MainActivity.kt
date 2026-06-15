@@ -3,6 +3,9 @@ package com.kaeru.vobsequentialplayer
 import android.app.PictureInPictureParams
 import android.app.PendingIntent
 import android.app.RemoteAction
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState as MediaPlaybackState
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -11,7 +14,9 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Rational
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -56,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -65,9 +71,11 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.LifecycleOwner
 import com.kaeru.vobsequentialplayer.ui.theme.VOBSequentialPlayerTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -178,7 +186,7 @@ class MainActivity : ComponentActivity() {
 class PipActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != ACTION_TOGGLE_PLAY_PAUSE) return
-        PipCommandBus.togglePlayPause.tryEmit(Unit)
+        PipCommandBus.commands.tryEmit(PlayerCommand.TogglePlayPause)
     }
 }
 
@@ -200,7 +208,17 @@ data class VobFileItem(
 )
 
 object PipCommandBus {
-    val togglePlayPause = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val commands = kotlinx.coroutines.flow.MutableSharedFlow<PlayerCommand>(extraBufferCapacity = 8)
+}
+
+sealed class PlayerCommand {
+    data object TogglePlayPause : PlayerCommand()
+    data object Play : PlayerCommand()
+    data object Pause : PlayerCommand()
+    data object Stop : PlayerCommand()
+    data object Next : PlayerCommand()
+    data object Previous : PlayerCommand()
+    data class SeekTo(val positionMs: Long) : PlayerCommand()
 }
 
 class MainViewModel : ViewModel() {
@@ -919,7 +937,41 @@ fun PlayerScreen(
     var errorMessage by remember { mutableStateOf("") }
     var sliderDragging by remember { mutableStateOf(false) }
     var sliderPosition by remember { mutableStateOf(0f) }
+    var videoLayout by remember { mutableStateOf<VLCVideoLayout?>(null) }
     val clickSource = remember { MutableInteractionSource() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val mediaSession = remember(context) {
+        MediaSession(context, "VOBSequentialPlayer").apply {
+            setFlags(
+                MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+            )
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    PipCommandBus.commands.tryEmit(PlayerCommand.Play)
+                }
+
+                override fun onPause() {
+                    PipCommandBus.commands.tryEmit(PlayerCommand.Pause)
+                }
+
+                override fun onStop() {
+                    PipCommandBus.commands.tryEmit(PlayerCommand.Stop)
+                }
+
+                override fun onSkipToNext() {
+                    PipCommandBus.commands.tryEmit(PlayerCommand.Next)
+                }
+
+                override fun onSkipToPrevious() {
+                    PipCommandBus.commands.tryEmit(PlayerCommand.Previous)
+                }
+
+                override fun onSeekTo(pos: Long) {
+                    PipCommandBus.commands.tryEmit(PlayerCommand.SeekTo(pos))
+                }
+            })
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -928,7 +980,61 @@ fun PlayerScreen(
             mediaPlayer.detachViews()
             mediaPlayer.release()
             libVLC.release()
+            mediaSession.setActive(false)
+            mediaSession.release()
             activity.isPlayerActive.value = false
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    DisposableEffect(activity, isPlaying) {
+        if (isPlaying) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    DisposableEffect(videoLayout, mediaPlayer) {
+        val layout = videoLayout
+        if (layout != null) {
+            runCatching {
+                mediaPlayer.detachViews()
+            }
+            runCatching {
+                mediaPlayer.attachViews(layout, null, false, false)
+                vlcViewReady = true
+            }.onFailure { e ->
+                errorMessage = e.message ?: "VLC init error"
+            }
+        }
+        onDispose {
+            if (layout != null) {
+                runCatching {
+                    mediaPlayer.detachViews()
+                }
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, videoLayout) {
+        val observer = object : DefaultLifecycleObserver {
+            override fun onResume(owner: LifecycleOwner) {
+                val layout = videoLayout ?: return
+                runCatching {
+                    mediaPlayer.detachViews()
+                    mediaPlayer.attachViews(layout, null, false, false)
+                }.onFailure { e ->
+                    errorMessage = e.message ?: "Failed to restore video output"
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -942,12 +1048,14 @@ fun PlayerScreen(
                     isPlaying = true
                     activity.isPlayerActive.value = true
                     activity.updatePipActions(true)
+                    mediaSession.isActive = true
                 }
                 MediaPlayer.Event.Paused,
                 MediaPlayer.Event.Stopped -> {
                     isPlaying = false
                     activity.isPlayerActive.value = false
                     activity.updatePipActions(false)
+                    mediaSession.isActive = true
                 }
                 MediaPlayer.Event.EndReached -> {
                     if (hasNext && !isNavigating) {
@@ -1014,9 +1122,74 @@ fun PlayerScreen(
     }
 
     LaunchedEffect(mediaPlayer) {
-        PipCommandBus.togglePlayPause.collect {
-            if (mediaPlayer.isPlaying) mediaPlayer.pause() else mediaPlayer.play()
+        PipCommandBus.commands.collect { command ->
+            when (command) {
+                PlayerCommand.TogglePlayPause -> {
+                    if (mediaPlayer.isPlaying) mediaPlayer.pause() else mediaPlayer.play()
+                }
+                PlayerCommand.Play -> mediaPlayer.play()
+                PlayerCommand.Pause -> mediaPlayer.pause()
+                PlayerCommand.Stop -> {
+                    mediaPlayer.pause()
+                    onSavePlaybackState(currentFile.uri, currentTime, totalTime)
+                }
+                PlayerCommand.Next -> {
+                    if (hasNext && !isNavigating) {
+                        isNavigating = true
+                        onNavigate(currentIndex + 1)
+                    }
+                }
+                PlayerCommand.Previous -> {
+                    if (currentTime > 3000L) {
+                        mediaPlayer.time = 0L
+                    } else if (hasPrev && !isNavigating) {
+                        isNavigating = true
+                        onNavigate(currentIndex - 1)
+                    } else {
+                        mediaPlayer.time = 0L
+                    }
+                }
+                is PlayerCommand.SeekTo -> {
+                    mediaPlayer.time = command.positionMs.coerceAtLeast(0L)
+                }
+            }
         }
+    }
+
+    LaunchedEffect(mediaSession, currentFile.uri, folderName, totalTime, currentTime, isPlaying) {
+        mediaSession.setMetadata(
+            MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, currentFile.name)
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, currentFile.name)
+                .putString(
+                    MediaMetadata.METADATA_KEY_ALBUM,
+                    folderName ?: "VOBSequentialPlayer"
+                )
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, totalTime.coerceAtLeast(0L))
+                .build()
+        )
+
+        val actions = MediaPlaybackState.ACTION_PLAY_PAUSE or
+            MediaPlaybackState.ACTION_PLAY or
+            MediaPlaybackState.ACTION_PAUSE or
+            MediaPlaybackState.ACTION_STOP or
+            MediaPlaybackState.ACTION_SKIP_TO_NEXT or
+            MediaPlaybackState.ACTION_SKIP_TO_PREVIOUS or
+            MediaPlaybackState.ACTION_SEEK_TO
+
+        val state = if (isPlaying) MediaPlaybackState.STATE_PLAYING else MediaPlaybackState.STATE_PAUSED
+        mediaSession.setPlaybackState(
+            MediaPlaybackState.Builder()
+                .setActions(actions)
+                .setState(
+                    state,
+                    currentTime.coerceAtLeast(0L),
+                    if (isPlaying) 1f else 0f,
+                    SystemClock.elapsedRealtime()
+                )
+                .build()
+        )
+        mediaSession.isActive = true
     }
 
     LaunchedEffect(currentFile.uri, isPlaying) {
@@ -1045,12 +1218,7 @@ fun PlayerScreen(
         AndroidView(
             factory = { ctx ->
                 VLCVideoLayout(ctx).apply {
-                    try {
-                        mediaPlayer.attachViews(this, null, false, false)
-                        vlcViewReady = true
-                    } catch (e: Exception) {
-                        errorMessage = e.message ?: "VLC init error"
-                    }
+                    videoLayout = this
                 }
             },
             modifier = Modifier.fillMaxSize()
@@ -1118,6 +1286,19 @@ fun PlayerScreen(
                         }
                     }) {
                         Text("⧉", color = Color.White, style = MaterialTheme.typography.titleLarge)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .background(Color(0xFF202124))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Button
+                            ) { activity.moveTaskToBack(true) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                    ) {
+                        Text("バックグラウンド", color = Color.White)
                     }
                 }
 
