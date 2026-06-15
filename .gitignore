@@ -1,0 +1,33 @@
+# Android / Gradle
+.gradle/
+**/build/
+**/captures/
+.externalNativeBuild/
+.cxx/
+.kotlin/
+**/.kotlin/
+
+# IDE state
+.idea/
+*.iml
+*.iws
+*.ipr
+
+# Local config
+local.properties
+**/local.properties
+.env
+.env.*
+*.env
+
+# Common secret / key material
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# OS junk
+.DS_Store
+Thumbs.db
