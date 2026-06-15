@@ -970,6 +970,7 @@ fun PlayerScreen(
                     PipCommandBus.commands.tryEmit(PlayerCommand.SeekTo(pos))
                 }
             })
+            isActive = true
         }
     }
 
@@ -1157,14 +1158,11 @@ fun PlayerScreen(
     }
 
     LaunchedEffect(mediaSession, currentFile.uri, folderName, totalTime, currentTime, isPlaying) {
+        val playbackTitle = folderName?.takeIf { it.isNotBlank() } ?: currentFile.name
         mediaSession.setMetadata(
             MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, currentFile.name)
-                .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, currentFile.name)
-                .putString(
-                    MediaMetadata.METADATA_KEY_ALBUM,
-                    folderName ?: "VOBSequentialPlayer"
-                )
+                .putString(MediaMetadata.METADATA_KEY_TITLE, playbackTitle)
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, playbackTitle)
                 .putLong(MediaMetadata.METADATA_KEY_DURATION, totalTime.coerceAtLeast(0L))
                 .build()
         )
@@ -1277,29 +1275,6 @@ fun PlayerScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    IconButton(onClick = {
-                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                            val params = PictureInPictureParams.Builder()
-                                .setAspectRatio(Rational(16, 9))
-                                .build()
-                            activity.enterPictureInPictureMode(params)
-                        }
-                    }) {
-                        Text("⧉", color = Color.White, style = MaterialTheme.typography.titleLarge)
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        modifier = Modifier
-                            .background(Color(0xFF202124))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                role = Role.Button
-                            ) { activity.moveTaskToBack(true) }
-                            .padding(horizontal = 16.dp, vertical = 10.dp)
-                    ) {
-                        Text("バックグラウンド", color = Color.White)
-                    }
                 }
 
                 Row(
