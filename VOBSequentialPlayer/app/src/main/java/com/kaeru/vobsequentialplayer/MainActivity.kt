@@ -3,12 +3,18 @@ package com.kaeru.vobsequentialplayer
 import android.app.PictureInPictureParams
 import android.app.PendingIntent
 import android.app.RemoteAction
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothProfile
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState as MediaPlaybackState
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.AssetFileDescriptor
 import android.graphics.drawable.Icon
 import android.net.Uri
@@ -43,7 +49,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
@@ -71,6 +79,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -153,6 +162,16 @@ class MainActivity : ComponentActivity() {
         isInPipMode.value = isInPictureInPictureMode
     }
 
+    override fun onStop() {
+        // Closing the PiP window (X button / swipe away) stops the activity
+        // while it's still reporting PiP mode, unlike a normal backgrounding
+        // where onPictureInPictureModeChanged(false) fires first.
+        if (isInPipMode.value) {
+            PipCommandBus.commands.tryEmit(PlayerCommand.Stop)
+        }
+        super.onStop()
+    }
+
     fun updatePipActions(isPlaying: Boolean) {
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) return
 
@@ -229,6 +248,8 @@ class MainViewModel : ViewModel() {
     var isLoading by mutableStateOf(false)
     var currentFolderUri by mutableStateOf<Uri?>(null)
     var currentFolderName by mutableStateOf<String?>(null)
+    var currentArtistName by mutableStateOf<String?>(null)
+    var playbackFinishedMessage by mutableStateOf<String?>(null)
 
     suspend fun bootstrap(context: Context) {
         isLoading = true
@@ -367,6 +388,7 @@ class MainViewModel : ViewModel() {
     ) {
         currentFolderUri = treeUri
         currentFolderName = resolveDisplayFolderName(context, treeUri)
+        currentArtistName = resolveAncestorFolderName(context, treeUri, 2)
         isLoading = true
         val files = scanForVobFiles(context, treeUri)
         vobFiles = files
@@ -380,6 +402,18 @@ class MainViewModel : ViewModel() {
             currentScreen = Screen.FileList
         }
         isLoading = false
+    }
+
+    fun showPlaybackFinished(folderName: String?) {
+        playbackFinishedMessage = if (!folderName.isNullOrBlank()) {
+            "「$folderName」の再生が終わりました。"
+        } else {
+            "再生が終わりました。"
+        }
+    }
+
+    fun clearPlaybackFinishedMessage() {
+        playbackFinishedMessage = null
     }
 }
 
@@ -519,6 +553,21 @@ private fun resolveFileSizeBytes(context: Context, fileUri: Uri): Long {
     }.getOrNull()?.takeIf { it > 0L } ?: 0L
 }
 
+private fun releasePlaybackAudioFocus(
+    audioManager: AudioManager,
+    audioFocusRequest: AudioFocusRequest?,
+    audioFocusChangeListener: AudioManager.OnAudioFocusChangeListener
+) {
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+        if (audioFocusRequest != null) {
+            audioManager.abandonAudioFocusRequest(audioFocusRequest)
+        }
+    } else {
+        @Suppress("DEPRECATION")
+        audioManager.abandonAudioFocus(audioFocusChangeListener)
+    }
+}
+
 private data class RecentFolderItem(
     val folderUri: String,
     val folderName: String,
@@ -549,6 +598,19 @@ fun MainApp(viewModel: MainViewModel = viewModel(), activity: MainActivity) {
     }
 
     Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+        if (viewModel.playbackFinishedMessage != null) {
+            AlertDialog(
+                onDismissRequest = { viewModel.clearPlaybackFinishedMessage() },
+                title = { Text("再生が終わりました") },
+                text = { Text(viewModel.playbackFinishedMessage ?: "再生が終わりました。") },
+                confirmButton = {
+                    Button(onClick = { viewModel.clearPlaybackFinishedMessage() }) {
+                        Text("OK")
+                    }
+                }
+            )
+        }
+
         if (viewModel.currentScreen == Screen.FileList && viewModel.startupResumeEntry != null) {
             val resumeEntry = viewModel.startupResumeEntry
             if (resumeEntry != null) {
@@ -648,6 +710,11 @@ fun MainApp(viewModel: MainViewModel = viewModel(), activity: MainActivity) {
                 },
                 onNavigate = { newIndex ->
                     viewModel.currentScreen = Screen.Player(screen.files, newIndex)
+                },
+                onPlaybackFinished = {
+                    activity.isPlayerActive.value = false
+                    viewModel.currentScreen = Screen.FileList
+                    viewModel.showPlaybackFinished(viewModel.currentFolderName)
                 }
             )
         }
@@ -676,37 +743,85 @@ fun VobFileListScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
+            .padding(16.dp)
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(onClick = { launcher.launch(null) }) {
-                Text("Select Folder")
+                Text("フォルダを選択")
             }
             Button(onClick = { viewModel.currentScreen = Screen.History }) {
-                Text("History")
+                Text("履歴")
             }
         }
+
         Spacer(Modifier.height(16.dp))
 
+        if (!viewModel.currentFolderName.isNullOrBlank() || !viewModel.currentArtistName.isNullOrBlank()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant
+                )
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text(
+                        text = viewModel.currentFolderName ?: "Unknown Folder",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    if (!viewModel.currentArtistName.isNullOrBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "アーティスト: ${viewModel.currentArtistName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+
         when {
-            viewModel.isLoading -> CircularProgressIndicator()
-            viewModel.vobFiles.isEmpty() -> Text("No VOB files found. Please select a folder.")
+            viewModel.isLoading -> Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator()
+            }
+            viewModel.vobFiles.isEmpty() -> Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("VOBファイルが見つかりません。フォルダを選択してください。")
+            }
             else -> {
                 Text(
-                    "${viewModel.vobFiles.size} files found",
+                    "VOBファイル ${viewModel.vobFiles.size} 件",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(8.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(8.dp))
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
                     itemsIndexed(viewModel.vobFiles) { index, file ->
+                        val isLargeFile = file.sizeBytes >= 1_000L * 1024L * 1024L
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 4.dp)
-                                .clickable { onFileSelected(index) }
+                                .clickable { onFileSelected(index) },
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isLargeFile) {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surface
+                                }
+                            )
                         ) {
                             Row(
                                 Modifier.padding(12.dp),
@@ -715,13 +830,22 @@ fun VobFileListScreen(
                                 Box(
                                     modifier = Modifier
                                         .size(width = 96.dp, height = 54.dp)
-                                        .background(Color(0xFF1E1E1E)),
+                                        .background(
+                                            if (isLargeFile) {
+                                                MaterialTheme.colorScheme.tertiaryContainer
+                                            } else {
+                                                Color(0xFF1E1E1E)
+                                            }
+                                        ),
                                     contentAlignment = Alignment.Center
-                                )
-                                {
+                                ) {
                                     Text(
                                         "VOB",
-                                        color = Color.Gray,
+                                        color = if (isLargeFile) {
+                                            MaterialTheme.colorScheme.onTertiaryContainer
+                                        } else {
+                                            Color.Gray
+                                        },
                                         style = MaterialTheme.typography.titleMedium
                                     )
                                 }
@@ -739,7 +863,11 @@ fun VobFileListScreen(
                                     Text(
                                         formatFileSize(file.sizeBytes),
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = if (isLargeFile) {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
                                     )
                                 }
 
@@ -891,7 +1019,8 @@ fun PlayerScreen(
     folderName: String?,
     onSavePlaybackState: (Uri, Long, Long) -> Unit,
     onBack: () -> Unit,
-    onNavigate: (Int) -> Unit
+    onNavigate: (Int) -> Unit,
+    onPlaybackFinished: () -> Unit
 ) {
     if (files.isEmpty()) {
         Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -925,6 +1054,37 @@ fun PlayerScreen(
         LibVLC(context, options)
     }
     val mediaPlayer = remember(libVLC) { MediaPlayer(libVLC) }
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
+    val audioAttributes = remember {
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+            .build()
+    }
+    val audioFocusChangeListener = remember {
+        AudioManager.OnAudioFocusChangeListener { focusChange ->
+            when (focusChange) {
+                AudioManager.AUDIOFOCUS_LOSS,
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    PipCommandBus.commands.tryEmit(PlayerCommand.Pause)
+                }
+            }
+        }
+    }
+    val audioFocusRequest = remember(context, audioAttributes, audioFocusChangeListener) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(audioAttributes)
+                .setAcceptsDelayedFocusGain(false)
+                .setOnAudioFocusChangeListener(audioFocusChangeListener)
+                .build()
+        } else {
+            null
+        }
+    }
 
     var controlsVisible by remember { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(false) }
@@ -940,6 +1100,26 @@ fun PlayerScreen(
     var videoLayout by remember { mutableStateOf<VLCVideoLayout?>(null) }
     val clickSource = remember { MutableInteractionSource() }
     val lifecycleOwner = LocalLifecycleOwner.current
+    val noisyReceiver = remember {
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    AudioManager.ACTION_AUDIO_BECOMING_NOISY -> {
+                        PipCommandBus.commands.tryEmit(PlayerCommand.Pause)
+                    }
+                    BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
+                        val state = intent.getIntExtra(
+                            BluetoothProfile.EXTRA_STATE,
+                            BluetoothProfile.STATE_DISCONNECTED
+                        )
+                        if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                            PipCommandBus.commands.tryEmit(PlayerCommand.Pause)
+                        }
+                    }
+                }
+            }
+        }
+    }
     val mediaSession = remember(context) {
         MediaSession(context, "VOBSequentialPlayer").apply {
             setFlags(
@@ -985,6 +1165,25 @@ fun PlayerScreen(
             mediaSession.release()
             activity.isPlayerActive.value = false
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            runCatching {
+                releasePlaybackAudioFocus(audioManager, audioFocusRequest, audioFocusChangeListener)
+            }
+        }
+    }
+
+    DisposableEffect(context) {
+        val filter = IntentFilter().apply {
+            addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+        }
+        ContextCompat.registerReceiver(
+            context,
+            noisyReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        onDispose {
+            runCatching { context.unregisterReceiver(noisyReceiver) }
         }
     }
 
@@ -1056,12 +1255,22 @@ fun PlayerScreen(
                     isPlaying = false
                     activity.isPlayerActive.value = false
                     activity.updatePipActions(false)
+                    runCatching {
+                        releasePlaybackAudioFocus(audioManager, audioFocusRequest, audioFocusChangeListener)
+                    }
                     mediaSession.isActive = true
                 }
                 MediaPlayer.Event.EndReached -> {
                     if (hasNext && !isNavigating) {
                         isNavigating = true
                         onNavigate(currentIndex + 1)
+                    } else if (!isNavigating) {
+                        onSavePlaybackState(
+                            currentFile.uri,
+                            totalTime.takeIf { it > 0L } ?: currentTime,
+                            totalTime
+                        )
+                        onPlaybackFinished()
                     }
                 }
                 MediaPlayer.Event.EncounteredError -> {
@@ -1072,6 +1281,28 @@ fun PlayerScreen(
         }
         mediaPlayer.setEventListener(listener)
         onDispose { mediaPlayer.setEventListener(null) }
+    }
+
+    fun requestPlaybackAudioFocus(): Boolean {
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            val request = audioFocusRequest ?: return false
+            audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(
+                audioFocusChangeListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN
+            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+    }
+
+    fun playWithAudioFocus() {
+        if (requestPlaybackAudioFocus()) {
+            mediaPlayer.play()
+        } else {
+            isPlaying = false
+        }
     }
 
     LaunchedEffect(currentFile.uri, vlcViewReady) {
@@ -1088,7 +1319,7 @@ fun PlayerScreen(
             mediaPlayer.stop()
             mediaPlayer.media = media
             media.release()
-            mediaPlayer.play()
+            playWithAudioFocus()
             if (startPositionMs > 0L && !hasAppliedResumePosition) {
                 delay(300)
                 mediaPlayer.time = startPositionMs
@@ -1126,13 +1357,21 @@ fun PlayerScreen(
         PipCommandBus.commands.collect { command ->
             when (command) {
                 PlayerCommand.TogglePlayPause -> {
-                    if (mediaPlayer.isPlaying) mediaPlayer.pause() else mediaPlayer.play()
+                    if (mediaPlayer.isPlaying) {
+                        mediaPlayer.pause()
+                    } else {
+                        playWithAudioFocus()
+                    }
                 }
-                PlayerCommand.Play -> mediaPlayer.play()
-                PlayerCommand.Pause -> mediaPlayer.pause()
+                PlayerCommand.Play -> playWithAudioFocus()
+                PlayerCommand.Pause -> {
+                    mediaPlayer.pause()
+                    releasePlaybackAudioFocus(audioManager, audioFocusRequest, audioFocusChangeListener)
+                }
                 PlayerCommand.Stop -> {
                     mediaPlayer.pause()
                     onSavePlaybackState(currentFile.uri, currentTime, totalTime)
+                    releasePlaybackAudioFocus(audioManager, audioFocusRequest, audioFocusChangeListener)
                 }
                 PlayerCommand.Next -> {
                     if (hasNext && !isNavigating) {
